@@ -16,7 +16,7 @@ The first thing, which is also the most important thing is: to load PKE buffer i
 2. If no special announcement, all of the variable in mathematics are belongs to $\mathbb{N}$.
 :::
 
-### Check `Header`
+### Parse `Header`
 
 Once you loaded the PKE buffer, please do:
 
@@ -41,7 +41,7 @@ Let $a_{\mathit{sh}}$=`SectionHeader` address, *A*=all section name character se
 
 \begin{gather*}
 a_{\mathit{sh}} = b + v_{\mathit{secindex}.\mathit{base}} \\
-A = [a_{\mathit{sh}} + \mathtt{0x10},\; a_{\mathit{sh}} + \mathtt{0x10} + v_{\mathit{secindex}.\mathit{name_len}}]
+A = [a_{\mathit{sh}} + \mathtt{0x10},\; a_{\mathit{sh}} + \mathtt{0x10} + v_{\mathit{secindex}.\mathit{name\_len}}]
 \end{gather*}
 
 Let *B*= the data sets, you could get the data's base address and its length through:
@@ -53,7 +53,18 @@ B = [a_{\mathit{data}}, a_{\mathit{data}} + v_{\mathit{sechead}.\mathit{size}})
 
 For further informations, you shall lookup the `SectionHeader`'s definitions. See also @sec-pke-section-hdr.
 
+### Parsing Flow Summary
+When parsing a PKE, you shall do:
+
+1. Verify header;
+2. Get essential imformation from construced header;
+3. Get `SectionIndex` and its base;
+4. Get `SectionHeader` to get section data base;
+5. Construct a slice so that you can operate with raw stream.
+
 The loading precedure can be described by following figure:
+
+![Flowchart of parsing PKE](../assets/fig-5.1-pke-load-flowchart.svg)
 
 ## Construct PKE
 
@@ -92,9 +103,17 @@ A correctly constructed header provides basic validity verification for subseque
 The `SectionIndex` table starts right after the global header. Each `SectionIndex` entry occupies $\mathtt{0x40}$ bytes, and entries are stored contiguously without gaps.
 
 Let $N = v_{\mathit{header}.\mathit{sections}}$ represent the total section count.
-The total occupied size of the index table satisfies: $S_{\mathit{index-table}} = N \times \mathtt{0x40}$
+The total occupied size of the index table satisfies:
 
-The base offset of the first `SectionIndex` is fixed: $a_{\mathit{si-base}} = b + \mathtt{0x80}$
+$$
+S_{\mathit{index-table}} = N \times \mathtt{0x40}
+$$
+
+The base offset of the first `SectionIndex` is fixed:
+
+$$
+a_{\mathit{si-base}} = b + \mathtt{0x80}
+$$
 
 ### Write Iterative `SectionIndex` Entries
 
