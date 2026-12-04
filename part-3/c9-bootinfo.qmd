@@ -1,0 +1,165 @@
+# The Boot Information Contract {#sec-bootinfo}
+
+::: {.callout-important}
+This chapter is a binary ABI description. All structures below are `#[repr(C, packed)]`; field order, field width and total size are normative. Nothing here may be reordered without a coordinated change in both the bootloader and the kernel.
+:::
+
+## `BootInfo`
+
+```rust
+#[repr(C, packed)]
+pub struct BootInfo {
+    boot_mode: BootMode,
+    framebuffer: Framebuffer,
+    memmap: MemoryMap,
+    acpi_addr: u64,
+}
+```
+
+| Field | Type | Description |
+|:---|:---|:---|
+| `boot_mode` | `BootMode` | Which firmware path produced this information |
+| `framebuffer` | `Framebuffer` | Base address and geometry of the linear framebuffer |
+| `memmap` | `MemoryMap` | Physical memory map, up to 128 entries |
+| `acpi_addr` | `u64` | Physical address of the ACPI RSDP |
+
+: `BootInfo` fields {#tbl-bootinfo}
+
+`BootMode` is a plain C-style enum with two variants, `Legacy` and `Uefi`. Since `BootInfo` is packed, no padding exists between fields, and the whole structure comfortably fits inside a single 4 KiB page.
+
+## Where It Lives
+
+`BootInfo` is copied to the fixed physical address **`0x10000`** and never moved again. The kernel side reaches it through a `const unsafe fn` with no runtime work at all:
+
+```rust
+pub const unsafe fn get_bootinfo() -> &'static BootInfo {
+    const BI_PHYS: u64 = 0x10000;
+    unsafe { &*(BI_PHYS as *const BootInfo) }
+}
+```
+
+Three obligations follow from this, and all three are the kernel's problem rather than the loader's:
+
+1. The page must remain mapped and readable for the entire kernel lifetime;
+2. Nothing — kernel heap, frame allocator, page table pool — may be placed over `0x10000`;
+3. After the kernel installs its own page tables, the region should be mapped `PRESENT` but **not** `WRITABLE`, so an accidental write is a fault instead of silent corruption.
+
+Before copying, the loader clears the first 64 KiB (`0x10000` through `0x1FFFF`) so that stale firmware data cannot be mistaken for fields the loader did not fill. The clear is intentionally larger than the structure: it also wipes the staging area from @tbl-staging-slots that will never be read again.
+
+## `Framebuffer`
+
+```rust
+#[repr(C, packed)]
+pub struct Framebuffer {
+    fb_addr: u64,
+    width: u64,
+    height: u64,
+    bpp: u64,
+    pitch: u64,
+}
+```
+
+All five fields are 64-bit, which keeps the structure free of alignment traps on both boot paths. `bpp` is **bytes per pixel**, not bits: the loader divides the firmware's bit depth by eight before storing it. `pitch` is bytes per scan line, which is not necessarily `width * bpp` — firmware frequently pads scan lines to a 32- or 64-byte boundary.
+
+Pixel addressing therefore follows a single formula, valid for every mode:
+
+$$
+\mathit{offset}(x, y) = x \cdot v_{\mathit{fb}.\mathit{bpp}} + y \cdot v_{\mathit{fb}.\mathit{pitch}}
+$$
+
+and the pixel address is $v_{\mathit{fb}.\mathit{addr}} + \mathit{offset}(x,y)$. Note that the term order differs from the naive $y \cdot \mathit{pitch} + x$ only when you consider that both are summed; the formula above is the one the crate documents, and it keeps $x$ paired with `bpp` so that a future `stride` change cannot silently swap the axes.
+
+On both paths the framebuffer itself is mapped at the fixed virtual window **`0xffffe00000000000`**, so `fb_addr` is a virtual address by the time the kernel sees it.
+
+## `MemoryMap`
+
+```rust
+#[repr(C, packed)]
+pub struct MemoryMap {
+    pub count: u32,
+    pub entries: [MemoryEntry; 128],
+}
+
+#[repr(C, packed)]
+pub struct MemoryEntry {
+    pub base_addr: u64,
+    pub length: u64,
+    pub mem_type: MemoryType,
+}
+```
+
+`count` semantics are described in @tbl-e820-mapping: it counts *usable* entries, not *written* entries. `MemoryType` is a `#[repr(u8)]` enum:
+
+| Value | Variant | Kernel may use as RAM |
+|:---|:---|:---|
+| 1 | `FreeRAM` | yes |
+| 2 | `Reserved` | no |
+| 3 | `AcpiReclaim` | only after ACPI tables are copied out |
+| 4 | `AcpiNvs` | no |
+| 5 | `BadMemory` | never |
+
+: `MemoryType` values {#tbl-memory-type}
+
+The 128-entry cap is a deliberate simplification. A machine with more than 128 distinct E820 or UEFI regions is either extremely fragmented or lying; the loader truncates, and the kernel treats truncation as a reason to be conservative about the top of memory.
+
+## The Jump
+
+Both paths converge on the same destination and the same stack:
+
+$$
+a_{\mathit{entry}} = \mathtt{0xffff800000000010}, \qquad a_{\mathit{stack}} = \mathtt{0xffff8000005ffff0}
+$$
+
+### Legacy
+
+The last mile of the BIOS path is assembly that has to be exactly right, because there is no exception handler to catch a mistake:
+
+1. `lgdt [GDT_PTR]` with the loader's own three-entry GDT (null, code, data; `limit = 25`);
+2. Mask the low byte of `esp`, so the stack is 256-byte aligned before the far jump;
+3. Push the kernel address in two halves and `ljmp $0x8, …` to load the 64-bit code selector;
+4. `.code64` — reload `ds/es/ss/fs/gs` with `0x10`;
+5. Pop the kernel address into `rax`, set `rsp = rbp = 0xffff8000005ffff0`;
+6. `jmp rax`.
+
+### UEFI
+
+Because the firmware already runs in 64-bit mode with a valid GDT, the UEFI path needs none of the above:
+
+```rust
+asm!(
+    "mov rax, {0}",
+    "mov rsp, 0xffff8000005ffff0",
+    "mov rbp, rsp",
+    in(reg) kernel_start,
+);
+asm!("jmp rax")
+```
+
+The asymmetry is intentional and documented so that nobody "fixes" the UEFI path by adding a GDT reload it does not need — or, worse, removes the GDT load from the legacy path because "UEFI works without it".
+
+::: {.callout-note}
+`RSP` is set to a fixed address on both paths. The kernel is expected to relocate its own stack during early initialisation; the value above is only guaranteed to be mapped and writable, not to be the final stack.
+:::
+
+## Kernel Header {#sec-kernel-header}
+
+The kernel image begins with a 16-byte header, produced by the `header` module of the bootloader crate:
+
+```rust
+#[repr(C, packed)]
+pub struct Header {
+    pub magic: u32,        // 0x504B4E4C, i.e. "PKNL"
+    pub version: [u16; 3], // [major, minor, patch]
+    pub _reserved: [u8; 6],
+}
+```
+
+| Field | Width | Meaning |
+|:---|:---|:---|
+| `magic` | 4 | `0x504B4E4C` = `PKNL`, ASCII little-endian |
+| `version` | 6 | Three `u16` values, `X.Y.Z` |
+| `_reserved` | 6 | Zeroed; must be ignored on read |
+
+: Kernel header layout {#tbl-kernel-header}
+
+The magic is the mirror image of PKE's `PKEX`: a kernel image is not a PKE, and a loader that confuses the two will reject both. The version field is three separate `u16`s rather than one packed integer, so `0.1.218` is representable without an artificial minor-version cap. The header is placed at the very start of the image, which means the load address and the header address coincide and the loader can validate before copying a single byte of `.text`.

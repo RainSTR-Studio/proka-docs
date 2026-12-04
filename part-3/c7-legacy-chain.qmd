@@ -1,0 +1,76 @@
+# The Legacy (BIOS) Boot Chain
+
+The legacy path is the historical core of the project and still the most instructive: it has to build, from real mode, everything the kernel takes for granted. The chain has four stages, each with one job.
+
+```
+firmware ──> stage 1 (MBR, 16-bit) ──> stage 2 (16-bit, real mode) ──> stage 3 (32-bit, protected)
+                                   └─> stage 4 (Rust loader core, 64-bit via stage 3)
+```
+
+## Stage 1 — the MBR
+
+`legacy/boot/mbr.asm` occupies the 512-byte master boot record. It does three things and then gets out of the way:
+
+1. Relocates itself, so it can keep running while the BIOS still uses low memory;
+2. Finds and loads stage 2 through the BIOS disk services (`INT 0x13`), including the El Torito path for CD-ROM boot in `cdrom.asm`;
+3. Transfers control with the boot drive number in `DL`.
+
+No partition table parsing happens here. The design assumes a dedicated boot partition; sector arithmetic for a general partition table would have cost the space this stage does not have.
+
+## Stage 2 — real mode, gathering facts
+
+Stage 2 (`legacy/stage2/*.asm`) still runs in real mode, which is precisely why it is the right place to collect firmware-only information:
+
+- `getinfo.asm` — query `INT 0x15, EAX=0xE820` for the physical memory map, and the VBE mode information block through `INT 0x10, AX=0x4F00/0x4F01`;
+- `main.asm` — load the protected-mode payload and the kernel file from disk;
+- `prestg3.asm` — the hand-over stub that loads a flat GDT and sets `CR0.PE`.
+
+The results of the queries are staged at fixed physical addresses, because at this point there is no allocator to speak of:
+
+| Address | Content | Written by | Read by |
+|:---|:---|:---|:---|
+| `0x10000` | VBE info block (legacy path) | stage 2 | loader core |
+| `0x10100` | ACPI RSDP, as a `u64` | stage 2 / ACPI scan | loader core |
+| `0x10200` | E820 memory map | stage 2 | loader core |
+
+: Fixed staging addresses used by the legacy chain {#tbl-legacy-staging}
+
+::: {.callout-important}
+These three addresses are a private contract between the BIOS chain and the loader core. On the UEFI path the same three slots are reused with different payloads (@sec-uefi-chain), which is why the loader core can be boot-mode-agnostic: it always reads the same addresses and interprets them according to `BootMode`.
+:::
+
+## Stage 3 — protected mode to long mode
+
+Stage 3 (`legacy/stage3/main.c`, `load.asm`, `paging.h`, `acpi.h`, `error.asm`) is where the real work happens:
+
+1. Enable `PAE`, because long mode page tables are 4-level and cannot be reached without it;
+2. Build the four-level hierarchy: a `PML4`, a single `PDPT`, and `PD` entries that identity-map the low region and map the higher-half window the kernel will live in;
+3. Set `EFER.LME`, then `CR0.PG`, entering long mode;
+4. Load a 64-bit code segment and jump into the Rust loader core.
+
+Two details matter for later chapters:
+
+- The mapping installed here uses 2 MiB pages, which is why the kernel link address can be page-aligned but does not need to be 4 KiB-aligned;
+- The framebuffer is made visible in the higher half at `0xffffe00000000000` (@sec-address-space-layout explains why this fixed window exists).
+
+## Stage 4 — the Rust loader core
+
+Stage 4 is the legacy target of the shared `loader_main`. It reads the staged E820 map from `0x10200`, converts it to the boot information layout, and jumps to the kernel. The conversion is where the E820 type numbers become `MemoryType`:
+
+| E820 type | `MemoryType` | Notes |
+|:---|:---|:---|
+| 1 | `FreeRAM` | usable |
+| 2 | `Reserved` | firmware reservations |
+| 3 | `AcpiReclaim` | reclaimable after ACPI parsing |
+| 4 | `AcpiNvs` | must survive into S3 |
+| anything else | `BadMemory` | counted, then excluded from `count` |
+
+: E820 to `MemoryType` mapping {#tbl-e820-mapping}
+
+The counting rule deserves a note: `MemoryMap.count` is **not** the number of entries written, it is the number of *non-`BadMemory`* entries. The `BadMemory` entries are still filled in place, so the array stays positionally faithful to the E820 map while `count` stays usable as "how many entries you may iterate". A reader that iterates `entries[..count]` is therefore only correct when the bad entries happen to be at the end — kernel code iterates all 128 slots and inspects `mem_type` instead.
+
+## Legacy Limitations
+
+- No `INT 0x13` LBA extensions means a very small bootable window;
+- The stage 2 payload is loaded by raw sector arithmetic, so the boot partition layout is effectively frozen by the build script;
+- Real-mode memory below 1 MiB is a shared resource among all four stages; the staging addresses above are chosen to avoid the lowest 64 KiB that the BIOS and the MBR still need.

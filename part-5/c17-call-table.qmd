@@ -1,0 +1,109 @@
+# The Call Table
+
+## `SyscallEntry`
+
+```rust
+pub struct SyscallEntry {
+    pub sysnum: u64,
+    pub page_table: u64,
+    pub stack: u64,
+    pub entry: extern "C" fn(u64, u64, u64, u64, u64) -> i64,
+}
+```
+
+| Field | Type | Purpose |
+|:---|:---|:---|
+| `sysnum` | `u64` | The lookup key; chosen by the registrant |
+| `page_table` | `u64` | **Physical** address of the `PML4` to load into `CR3` before entering the handler |
+| `stack` | `u64` | Stack top to install before calling the handler |
+| `entry` | `extern "C" fn(...) -> i64` | The handler itself, System V ABI, five arguments |
+
+: `SyscallEntry` fields {#tbl-syscall-entry}
+
+Three of the four fields together describe *how to enter* rather than *what to do*. That is the whole point: the table stores a destination context, not just a function pointer.
+
+### `page_table` is Physical, `entry` is Virtual
+
+This is the field pair most likely to be misused, so it is stated plainly:
+
+- `page_table` is a **physical** frame address. It is loaded directly into `CR3`, and `CR3` never contains a virtual address;
+- `entry` is a **virtual** address, and it only becomes meaningful *after* `CR3` has been switched. A handler that is valid in the registrant's address space is invalid in the kernel's, and vice versa.
+
+Consequence: the handler must be mapped at the same virtual address in the registrant's table as the value stored in `entry`. Since drivers are created from PKE images and their sections land at deterministic addresses (@sec-process-creation), this is satisfiable — but a driver that maps code at a dynamic address must register that address, not the PKE-relative one.
+
+## The Table
+
+```rust
+pub static SYSCALL: RwLock<Vec<SyscallEntry>> = {
+    let syscalls = Vec::new();
+    RwLock::new(syscalls)
+};
+```
+
+Deliberately minimal: a `Vec` behind a spin `RwLock`, no capacity reservation, no hash index, no per-entry liveness flag. Registration appends; lookup scans.
+
+::: {.callout-important}
+`RwLock<Vec<…>>` means the table can only be grown, never shrunk in place. There is no `deregister` in current revisions, so a driver that unloads leaves a dangling entry whose `page_table` may already have been freed by `remove` (@sec-termination). The correct handling is to refuse removal of a driver that owns entries; that check does not exist yet.
+:::
+
+## Registration
+
+Registration is not exposed as a POSIX-style `register_syscall` function. It is itself a call — a **drvcall** to the kernel's core-driver call-number enum:
+
+```rust
+#[repr(u64)]
+pub enum Callnum {
+    RegDriverType = 1,          // register a driver type; also performs MMIO setup
+    #[num_enum(default)]
+    Invalid = u64::MAX,
+}
+```
+
+| `Callnum` | Value | Meaning |
+|:---|:---|:---|
+| `RegDriverType` | `1` | Register the calling driver's type, and map its PCI BARs |
+| `Invalid` | `u64::MAX` | Catch-all for numbers the enum does not define |
+
+: Core-driver call numbers {#tbl-coredrv-callnum}
+
+`Invalid` being the `#[num_enum(default)]` variant is a design decision worth noticing: an unknown call number does not fault and does not panic, it arrives at a handler that can decide to reject it. That keeps a misbehaving driver from taking down the kernel through a bogus number, at the cost of one comparison on every drvcall.
+
+## What `RegDriverType` Actually Does
+
+```rust
+pub fn driver_type_reg(arg1: u64, _arg2: u64, did: u16) {
+    let typ = DrvType::from(arg1);
+    if typ == DrvType::Invalid { return; }
+    DRVTYPE_INDEX.write().push(DrvTypeTable { id: did, typ });
+    // … then map this driver's BARs into its own page table
+}
+```
+
+The sequence is:
+
+1. **Decode the declared type** from `arg1`. An unrecognised type is silently ignored — the driver continues to exist, it simply owns no devices;
+2. **Append `(did, type)` to `DRVTYPE_INDEX`**, the reverse index used to answer "which driver owns this device class";
+3. **Open the calling driver's page table** through `DRIVER_PROCESS`, using the `did` the kernel derived from the caller's identity — not a value the caller supplied;
+4. **Walk the PCI list**, and for each device whose base class maps to the declared `DrvType`, map its BARs.
+
+Step 3 is the security-critical one: `did` comes from the kernel's own knowledge of who is calling, so a driver cannot register *on behalf of another driver*. Step 4 is why registration is tied to hardware rather than being a pure table insert — the act of declaring "I am a storage driver" is also the act of receiving the memory-mapped registers of every storage device.
+
+| Argument | Meaning | Trusted? |
+|:---|:---|:---|
+| `arg1` | Driver type | No — decoded and validated |
+| `arg2` | Subtype as a short string pointer | No — currently unused |
+| `did` | Driver ID | Yes — derived by the kernel from the caller |
+
+: `RegDriverType` arguments {#tbl-regdrivertype-args}
+
+## Mapping the BARs
+
+BAR mapping uses 2 MiB pages (`Size2MiB`), which constrains what a driver can be given:
+
+$$
+\mathit{base}_{\mathit{map}} = \left\lfloor \frac{\mathit{base}_{\mathit{bar}}}{\mathtt{0x200000}} \right\rfloor \cdot \mathtt{0x200000}
+$$
+
+The BAR base is aligned *down* to a 2 MiB boundary, and the size is rounded up. A driver therefore always sees its registers at an offset from a page-aligned base, and must not assume its BAR starts exactly at the mapping base. This is the usual trade for using large pages: fewer TLB entries, coarser granularity.
+
+64-bit BARs (`Memory64`) are handled separately from 32-bit ones, because a 64-bit BAR splits its address across two configuration dwords and cannot be reconstructed from a single read. `Memory32` and `Memory64` are distinguished by the `pci_types` crate's `Bar` enum, and I/O-space BARs are not mapped at all — a driver that needs port I/O must ask for it, because port I/O cannot be memory-mapped.

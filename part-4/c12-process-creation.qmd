@@ -1,0 +1,168 @@
+# From PKE to Process {#sec-process-creation}
+
+## The Entry Point
+
+Process creation has exactly one public entry:
+
+```rust
+pub unsafe fn create(data: &[u8], priority: u8) -> Result<(), Error>
+```
+
+`data` is a complete PKE image already resident in kernel memory (the caller — typically a loader service — owns the buffer); `priority` is a scheduler hint. The function is `unsafe` for one reason: it assumes the buffer is mapped and lives at least as long as the call, because sections are copied out of it by offset.
+
+The whole procedure is eight steps, and the order is not negotiable — every step depends on an artefact produced by the previous one.
+
+## Step 1 — Parse and Validate
+
+```rust
+let parser = Parser::init(data).map_err(|_| Error::InvalidFormat)?;
+if parser.validate().is_err() {
+    return Err(Error::InvalidFormat);
+}
+```
+
+The parser checks the PKE magic, the version window and the section count, as described in *Part II*. Nothing is allocated before this point: a rejected image costs one failed parse and nothing else.
+
+::: {.callout-important}
+`Error::InvalidFormat` is returned for *both* "this is not a PKE at all" and "this is a PKE of an unsupported version". The distinction is deliberately collapsed at the API boundary; a caller that needs to tell them apart must re-parse the image itself.
+:::
+
+## Step 2 — Decide the Domain
+
+```rust
+let proctype = if parser.header().mode.contains(ExecMode::CoreDrv) {
+    ProcType::Driver
+} else {
+    ProcType::Normal
+};
+```
+
+This is the single place where `ExecMode` is interpreted. Note that the check uses `contains`, so a PKE with reserved bits set in `mode` is still classified by bit 0, consistent with @sec-pke-header-execmode ("reserved, shall be ignored").
+
+The classification is derived from the file, not from the caller. There is no API to force a normal process to become a driver, which is the correct default: privilege escalation should require a policy decision, not a parameter.
+
+## Step 3 — Load Each Loadable Section
+
+For every section in the PKE, in index order:
+
+1. Skip the section if `SectionFlag::LOADABLE` is clear — such a section is metadata only, and its bytes are never mapped;
+2. Compute the page count by rounding the section size **up** to the next 4 KiB boundary;
+3. Allocate that many *contiguous* physical frames;
+4. Copy the section's bytes out of the image buffer into those frames.
+
+The page count is
+
+$$
+P = \left\lceil \frac{v_{\mathit{sechead}.\mathit{size}}}{\mathtt{0x1000}} \right\rceil
+$$
+
+and the source range, in terms of the offsets established in *Part II*, is $[v_{\mathit{sechead}.\mathit{base}},\; v_{\mathit{sechead}.\mathit{base}} + v_{\mathit{sechead}.\mathit{size}})$.
+
+Two properties of this step matter downstream:
+
+- **Physical frames are contiguous per section**, which is why a single-entry TLB flush per section would suffice, and why a section can never straddle a frame boundary in a partially-copied state;
+- **Sections are not laid out in virtual order yet**. The mapping happens in step 5, where each section is placed at the next free virtual page. Physical and virtual order are independent, so a PKE cannot assume its sections are adjacent at run time.
+
+If the frame allocator cannot satisfy a request, the whole call fails with `Error::MemoryNotEnough`. The already-allocated frames are not returned — a known leak path on the error branch, tracked as an open issue rather than silently papered over.
+
+### Extra Operations: Machine Code Check for Drivers {#sec-pm-load-pke}
+If this PKE is marked as driver, a machine code check is required.
+
+Once you have parsed PKE and get each **executable** sections, you shall:
+
+- Check is it contains privileged instructions. Like `mov cr3, rax`, if the root of page table has been set to an invalid address, the whole machine will defintally boomed;
+- Check is any I/O port operations. Some I/O Port operations might damage the system. For example, malicious drivers could use DMA to overwrite any places of physical address and cause *Undefined Behavior*.
+
+## Step 4 — Build the `PML4`
+```rust
+let pml4_table = unsafe {
+    core::ptr::copy(PML4_ADDR as *const PageTable, pml4 as *mut PageTable, 1);
+    &mut *(pml4 as *mut PageTable)
+};
+pml4_table.zero();
+```
+
+The kernel's `PML4` is copied into a fresh frame and then zeroed. The copy exists to preserve whatever the architecture requires to be present in a valid address space (the page-table self-reference, if enabled); the zero immediately after removes all actual entries. What remains is an *empty* address space with the correct topology.
+
+Then a single subtree is grafted into slot 256 — the start of the higher half:
+
+```rust
+if proctype == ProcType::Driver {
+    pml4_table[256].set_addr(
+        PhysAddr::new(PDPT_HPROC_ADDR),
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+    );
+} else {
+    pml4_table[256].set_addr(
+        PhysAddr::new(PDPT_HIGH_ADDR),
+        PageTableFlags::PRESENT | PageTableFlags::WRITABLE,
+    );
+}
+```
+
+`PDPT_HPROC_ADDR` is the driver-side subtree, `PDPT_HIGH_ADDR` the normal-process subtree. Routing the graft through one of two constants — rather than through a caller-supplied pointer — is what makes the domain isolation structural rather than conventional: there is no code path that puts a driver's `PML4` on the normal subtree, or vice versa.
+
+## Step 5 — Map the Stack
+
+```rust
+const STACK_PAGES: usize = 2;
+```
+
+Two pages — 8 KiB — mapped at the very top of the canonical lower half:
+
+$$
+a_{\mathit{stack}}(i) = \mathtt{0x7fffffffe000} + i \cdot \mathtt{0x1000}, \qquad i \in [0, 2)
+$$
+
+with `NO_EXECUTE` always set, `WRITABLE` always set, and `USER_ACCESSIBLE` set only for `ProcType::Normal`. The last point is subtle: a driver's stack is *not* user-accessible, so even if a driver's ring-3 code were somehow reached (it cannot be — DPD runs at ring 0), it could not read the stack.
+
+`Context::normal()` and `Context::driver()` both set `rsp` and `rbp` to `0x7FFFFFFFF000`, the first byte above the mapped range. The first `push` therefore writes to `0x7FFFFFFFEFF8`, inside the top page — the standard "grows down into mapped memory" arrangement.
+
+## Step 6 — Map the Sections
+
+Each loaded section is mapped starting at `0x200000`, packed with no gaps:
+
+$$
+a_{\mathit{sec}}(k) = \mathtt{0x200000} + k \cdot \mathtt{0x1000}
+$$
+
+where $k$ is a running page counter shared across all sections, not a per-section index. Flags depend on the section's own `EXECABLE` bit:
+
+| `EXECABLE` | Flags (normal) | Flags (driver) |
+|:---|:---|:---|
+| set | `PRESENT \| USER_ACCESSIBLE` | `PRESENT` |
+| clear | `PRESENT \| WRITABLE \| NO_EXECUTE \| USER_ACCESSIBLE` | `PRESENT \| WRITABLE \| NO_EXECUTE` |
+
+: Section mapping flags {#tbl-section-flags}
+
+Executable sections are mapped **without** `WRITABLE`, which is a W^X enforcement that the PKE format makes possible: read-only code and writable data are separate sections by construction, so there is no need for `mprotect`-style runtime protection changes. A JIT would have to request a writable-executable mapping explicitly, and current revisions do not provide one.
+
+## Step 7 — Instantiate the Process Object
+
+```rust
+match proctype {
+    ProcType::Normal => create_normal(pml4, priority)?,
+    ProcType::Driver => create_driver(pml4)?,
+}
+```
+
+`create_normal` scans `NORMAL_PROCESS.process` for the first entry with `present == false`, installs the new object there, and pushes the index onto `NORMAL_QUEUE` as its PID. `create_driver` does the same against `DRIVER_PROCESS` / `DRIVER_QUEUE`, producing a DID.
+
+The two tables are pre-allocated to `MAX_PS = 16384` entries at boot, so creation never allocates process-table memory — only the object's own frames. The indices are recycled: a slot freed by `remove` is reused by the next process, which means a PID is not a globally unique identifier across time.
+
+## Step 8 — Done, Not Started
+
+Creating a process does **not** run it. The context is initialised to `RIP = 0x200000`, `RFLAGS = IF | ID`, and the selectors for the domain; the process sits in `Status::Ready` and waits in its queue until the scheduler picks it (@sec-scheduling). This separation is what allows a loader service to create several processes before any of them begins executing, which matters for drivers that expect their peers to exist.
+
+## Failure Modes
+
+| `Error` | Raised at | Meaning |
+|:---|:---|:---|
+| `InvalidFormat` | step 1 | Not a PKE, or unsupported version |
+| `MemoryNotEnough` | steps 3, 4, 5 | Frame allocator exhausted |
+| `AddressNotAligned` | reserved | Declared for alignment checks; not currently raised by `create` |
+| `PageError` | steps 5, 6 | `map_to` failed, typically a frame already mapped |
+| `InvalidIndex` | termination only | Index outside `MAX_PS` |
+| `ProcessNotExist` | termination only | Slot already not present |
+
+: Errors returned by the process subsystem {#tbl-process-errors}

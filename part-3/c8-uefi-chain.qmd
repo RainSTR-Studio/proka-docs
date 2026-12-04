@@ -1,0 +1,74 @@
+# The UEFI Boot Chain {#sec-uefi-chain}
+
+## A Different Starting Point
+
+The UEFI path starts where the legacy path ends: already in long mode, already with page tables, already with a framebuffer. The bootloader's remaining job is therefore not to *create* a machine state but to *convert* firmware state into the contract the kernel expects.
+
+`uefi/src/main.rs` is a `x86_64-unknown-uefi` application. Its outline is short, and deliberately so:
+
+```rust
+// uefi/src/main.rs (structure, not verbatim)
+fn main() -> Status {
+    // 1. Locate and load the kernel image through the LoadedImage / file protocol.
+    // 2. Ask the graphics output protocol for the current mode.
+    // 3. Get the memory map, twice: once to size the buffer, once to fill it.
+    // 4. ExitBootServices with the final map key.
+    // 5. Hand over: loader_main(BootMode::Uefi)
+}
+```
+
+## The Three Staged Facts
+
+The UEFI path reuses the same three physical slots as the legacy chain, with different payloads:
+
+| Address | Legacy payload | UEFI payload |
+|:---|:---|:---|
+| `0x10000` | VBE info block | `Framebuffer` (the loader's own struct) |
+| `0x10100` | ACPI RSDP as `u64` | same — RSDP as `u64`, filled before `ExitBootServices` |
+| `0x10200` | E820 array | `MemoryMapOwned` (the `uefi` crate's owned map) |
+
+: The staging slots and what each boot mode puts there {#tbl-staging-slots}
+
+Because the loader core reads `0x10200` as a `MemoryMapOwned` on the UEFI path and as an `E820Map` on the legacy path, the decision of *which structure lives there* has to be made before `ExitBootServices`. After that call there is no way to ask the firmware anything again, so a mistake here is unrecoverable — the map must already be copied out and already be in a layout the loader can read without firmware help.
+
+## Memory Map Conversion
+
+The `uefi` crate's memory types cross over to ProkaOS types as follows:
+
+| UEFI type | `MemoryType` |
+|:---|:---|
+| `CONVENTIONAL`, `LOADER_CODE`, `LOADER_DATA` | `FreeRAM` |
+| `BOOT_SERVICES_CODE`, `BOOT_SERVICES_DATA` | `FreeRAM` |
+| `RESERVED`, `MMIO` | `Reserved` |
+| `ACPI_RECLAIM` | `AcpiReclaim` |
+| `ACPI_NON_VOLATILE` | `AcpiNvs` |
+| everything else | `BadMemory` |
+
+: UEFI memory types to `MemoryType` {#tbl-uefi-memtypes}
+
+Treating `BOOT_SERVICES_CODE`/`BOOT_SERVICES_DATA` as free is safe *only because* the conversion happens after `ExitBootServices`: those regions are genuinely reclaimable once the services are gone. Converting them earlier would hand the kernel memory that the firmware is still using.
+
+Lengths arrive as pages and are converted explicitly:
+
+$$
+L = P \times \mathtt{0x1000}
+$$
+
+where $P$ is `page_count` and $L$ the byte length written into `MemoryEntry.length`.
+
+## Deliberate Simplifications
+
+The UEFI loader is intentionally less ambitious than a general purpose one:
+
+- It does not chain-load other `.efi` images, and does not use the `SimpleFileSystem` protocol to enumerate alternatives;
+- It does not construct new page tables. The firmware's identity mapping is kept, and the loader only adds the higher-half window that the kernel expects;
+- Because the CPU is already 64-bit, the GDT hand-over is a reload rather than a construction — but the same three-entry GDT is written, so both paths present an identical descriptor layout to the kernel;
+- There is no fallback to the legacy path: a machine is either booted as UEFI or as BIOS, never attempted twice.
+
+::: {.callout-tip}
+If a board boots the UEFI image but the kernel triple-faults immediately, the first thing to check is whether the framebuffer window at `0xffffe00000000000` was actually mapped. The UEFI path does not build a full page table, so that window is added by the loader core rather than inherited from firmware. A missing window manifests as a fault on the first `Framebuffer` write, not as a boot failure.
+:::
+
+## Signing
+
+The produced `bootx64.efi` is unsigned. On a machine with secure boot enforced there are only two options: enrol the image's hash as a trusted entry (possible on most boards, usually referred to as "custom mode"), or disable secure boot. This is a known limitation, not an oversight: signing infrastructure does not exist for the project yet.

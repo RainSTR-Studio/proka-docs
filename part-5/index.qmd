@@ -1,0 +1,24 @@
+# SMS / DMS
+
+## Lead-in {.unnumbered .unlisted}
+This part generally describes:
+
+- what the syscall management system (**SMS**) and the driver call management system (**DMS**) are, and why they are one subsystem with two faces;
+- how a call number becomes a callable entry, and who is allowed to create one;
+- the exact machine-level path a call takes, register by register;
+- how drvcalls differ from syscalls in direction and privilege;
+- what the design gives up in exchange for its flexibility.
+
+Some tips of reading this part:
+
+1. This part is the one place where the documentation is allowed to talk about specific registers, because the ABI *is* the content;
+2. If you only remember one thing from it, remember that a call number is a lookup key into a table, not an index into a fixed vector — there is no compile-time syscall list anywhere in the system.
+
+---
+
+This part is intended for:
+
+- **Driver developers** writing the code that registers entries;
+- **Userspace developers** calling them, who need the register contract exactly right;
+- **Kernel developers** modifying the dispatcher, the entry stub or the table;
+- **Architecture porters**, for whom the SMS/DMS split is the part most likely to need redesign rather than translation.

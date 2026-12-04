@@ -1,0 +1,82 @@
+# DrvCall: Drivers Calling Drivers
+
+## Why It Is Separate
+
+A syscall and a drvcall travel the same machine path (@sec-syscall-invocation). What separates them is not the hardware but the *shape of the relationship*:
+
+- A syscall is a **downward** request: a normal process asks a driver to do something it cannot do itself;
+- A drvcall is a **sideways** notification: a driver tells another driver, or the kernel's core-driver layer, about something that happened.
+
+Concretely, a storage driver that discovers a partition does not service a "read this" syscall from a filesystem driver — it *announces* the device. That is a drvcall: no return value of interest, no blocking, and often a broadcast to every registered driver of a compatible type.
+
+## The Two Namespaces
+
+There are two call-number spaces in the system, and they must not be conflated:
+
+| Namespace | Defines | Who calls it |
+|:---|:---|:---|
+| Core-driver calls | `Callnum` enum: `RegDriverType = 1`, `Invalid = u64::MAX` | drivers, into the kernel's core layer |
+| Syscall table | arbitrary numbers chosen by registrants | normal processes, into drivers |
+
+: The two call namespaces {#tbl-call-namespaces}
+
+`Callnum` is an ordinary Rust `#[repr(u64)]` enum with `num_enum`'s `FromPrimitive`. Its values are *fixed*, because they address a compile-time list of kernel services. The syscall table's values are *unfixed*, because they address a runtime population of drivers. The difference is not stylistic — it reflects who owns the callee.
+
+`Invalid = u64::MAX` as the default variant means an out-of-range number lands somewhere decidable rather than in undefined behaviour, and choosing `u64::MAX` rather than, say, `0` means the default is also the value least likely to collide with a legitimately chosen number.
+
+## Driver Types
+
+The only core-driver call implemented today is `RegDriverType`, and it does more than its name suggests:
+
+```rust
+let typ = DrvType::from(arg1);
+if typ == DrvType::Invalid { return; }
+DRVTYPE_INDEX.write().push(DrvTypeTable { id: did, typ });
+```
+
+The `DrvType` comes from the **PCI base class** of the device the driver intends to own, which is why registration doubles as a hardware claim:
+
+| Step | Effect |
+|:---|:---|
+| Decode `arg1` into `DrvType` | Invalid values are dropped silently |
+| Append `(did, typ)` to `DRVTYPE_INDEX` | Builds the "who owns this class" reverse index |
+| Map matching PCI BARs into the caller's table | Turns the claim into actual MMIO access |
+
+: Effects of `RegDriverType` {#tbl-regdrivertype-effects}
+
+Because the BAR mapping is performed *by the kernel into the driver's own page table*, a driver never maps its own devices. It cannot therefore map a device it did not claim, and it cannot map another driver's BAR even if it knows the physical address — the mapping is done on the registrant's behalf, from a list the kernel controls.
+
+## The `did` Trust Boundary {#sec-drvcall-did}
+
+The driving detail of this whole path is that the driver ID is not an argument:
+
+```rust
+pub fn driver_type_reg(arg1: u64, _arg2: u64, did: u16)
+```
+
+`did` is supplied by the kernel from its own record of the calling process. The implementation obtains the caller's page table by indexing `DRIVER_PROCESS` with that `did`, so a driver that could choose its own `did` could ask the kernel to map BARs into *another* driver's address space — a complete bypass of the domain isolation described in *Part IV*. The API shape prevents this by construction rather than by validation.
+
+::: {.callout-note}
+`arg2` is documented as "the subtype, a pointer to a `&str` within 16 bytes" and is currently unused (`_arg2`). The intent was a human-readable device subtype (`nvme`, `xhci`) for diagnostic listing. Until it is read, do not rely on it — and note that a pointer argument from ring 0 to the kernel has no meaningful validation story yet, which is probably why it was deferred.
+:::
+
+## Direction and Return Values
+
+| Aspect | Syscall | DrvCall |
+|:---|:---|:---|
+| Return value | `i64` in `RAX`; `-1` for unknown number | none meaningful; `RegDriverType` returns nothing |
+| Blocking | possible (handler chooses) | expected non-blocking |
+| Frequency | high, per request | low, at discovery/notification time |
+| Failure visibility | caller sees `-1` | silently dropped on invalid type |
+
+: Semantics of the two call kinds {#tbl-call-semantics}
+
+The asymmetry in failure visibility is intentional for the drvcall side. A driver that registers an unknown type is not doing anything harmful — it just owns nothing — and making that a fatal error would let a buggy driver abort a boot that would otherwise succeed with a reduced device set.
+
+## What Is Missing
+
+Three capabilities the design implies but does not yet provide:
+
+- **No peer addressing.** A drvcall cannot target a specific driver; it can only reach the kernel's core layer. Driver-to-driver calls would need either a registered table entry per peer or a broadcast mechanism;
+- **No unregistration.** `DRVTYPE_INDEX` only grows. A driver cannot release a device class, and a reloaded driver accumulates a second entry for the same class;
+- **No capability check.** Any driver may claim any PCI class, first-come-first-served. On a cooperative system this is fine; on an adversarial one, the first driver to load wins the device regardless of what it intends to do with it.

@@ -1,0 +1,71 @@
+# Why a Call Table, Not a Call Number
+
+## The Conventional Design
+
+Every familiar kernel assigns syscall numbers by committee: `0` is read, `1` is write, `2` is open, and so on, frozen forever because changing one breaks ABI. Adding a service means either taking the next free number or, worse, multiplexing an "ioctl"-style escape hatch.
+
+That model has three costs ProkaOS is unwilling to pay:
+
+1. **Number allocation becomes a scarce resource**, and the numbering authority sits in the kernel;
+2. **Every new service is a kernel change**, even when the implementation lives entirely in userspace or in a driver;
+3. **The numbering space leaks into user code as a constant table**, so an incompatible change is never merely a code change — it is an ABI break.
+
+## The ProkaOS Design
+
+The kernel owns a **table**, not a set of functions. Entries are inserted at run time by drivers, and looked up by number at call time:
+
+$$
+\mathit{number} \in \big[0,\; 2^{\mathit{GRLEN}}\big)
+$$
+
+where $\mathit{GRLEN}$ is the register width of the calling convention — 32 on i386, 64 on x86_64, 16 on 8086, as defined in *Part I*. On x86_64 that is a space of $2^{64}$ keys, which is effectively "any `u64` you like".
+
+Nothing is reserved. There is no `0 = read`. A driver that wants number `0x1234_5678_9ABC_DEF0` may take it; a driver that wants `1` may take `1`. The first registrant wins, and a second registration for the same number is rejected rather than silently shadowing the first.
+
+## Two Names, One Mechanism
+
+The subsystem is referred to as **SMS/DMS** (*Syscall Management System* / *Driver Call Management System*), or **SDMS** for short. The two halves share the table, the dispatcher, the calling convention and the entry stub. They differ in **direction**:
+
+| | Syscall (SMS) | DrvCall (DMS) |
+|:---|:---|:---|
+| Typical caller | normal process (ring 3) | driver process (ring 0) |
+| Typical callee | driver-supplied handler | driver-supplied handler |
+| Number space | same table | same table, different call-number enum |
+| Registration right | drivers only | drivers only |
+| Purpose | request a service | notify or command a peer driver |
+
+: Syscall vs. drvcall {#tbl-sms-dms}
+
+Both are "call a function that lives in someone else's address space, with the kernel mediating the address-space switch". Section @sec-syscall-invocation describes the machine path once, and it applies to both.
+
+## What the Kernel Still Controls
+
+Deregulation of numbering does not mean deregulation of policy. The kernel keeps four levers:
+
+- **Registration is restricted to drivers.** A normal process cannot create an entry. The reasoning is that an entry is a landing site for a privilege transition, and normal processes have no legitimate reason to own one;
+- **The entry point, page table and stack are supplied by the registrant but validated by the kernel.** The dispatcher does not execute a pointer out of thin air: it switches `CR3` to the registrant's table and `RSP` to a stack the registrant declared;
+- **The table is a `RwLock<Vec<…>>`.** Lookups happen under a read lock and are therefore serialised against registration, which is a correctness requirement rather than a performance choice;
+- **Unknown numbers fail closed.** A lookup that finds nothing returns `-1`; there is no default handler, no fallback, and no way to install a catch-all.
+
+## The Cost
+
+The design's flexibility is paid for in three places, and all three are visible in the code:
+
+1. **No static verification.** A compiler cannot check that a call number exists. A typo is a runtime `-1`, not a build error;
+2. **No stable ABI.** Two builds of the same driver may disagree about numbers if registration order or source constants changed. There is no versioned table, so "which number is console write" is a per-deployment fact;
+3. **Lookup is a linear scan.** `SYSCALL.read().iter().find(|s| s.sysnum == call_num)` is $O(n)$ in the number of registered entries, on every call. With tens of entries this is noise; with thousands it would not be, and a hash map is the obvious future change.
+
+::: {.callout-note}
+The linear scan is also the reason the table holds `SyscallEntry` **by value** rather than by pointer: the lookup already walks every entry, so an extra indirection would be paid on every call even though it buys nothing.
+:::
+
+## Relationship to the IPC Services
+
+The kernel's IPC layer (`proc:/`, `mem:/`, `console:/`, and the not-yet-implemented `fs:/` and `dev:/`) sits **on top of** this mechanism rather than beside it. Those services are addressed by `ServiceId` and dispatched by a router, but the router itself is reached through one entry in the table. The layering is:
+
+```
+ring 3 code  ──syscall(number, args)──▶  dispatcher  ──▶  service router  ──▶  proc:/ mem:/ console:/
+ring 0 driver ──drvcall(number, args)─▶  dispatcher  ──▶  driver handler
+```
+
+This matters for readers of the IPC notes: the `ServiceId` space (0–4) is a *second*, higher-level namespace. It is not the syscall number space and does not extend it. A single syscall number can serve all five services if the router is addressed that way.

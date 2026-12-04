@@ -1,0 +1,151 @@
+# The Invocation Path {#sec-syscall-invocation}
+
+## Register Contract
+
+On x86_64, a call carries its number and arguments in registers, because the whole point of the mechanism is to avoid a memory round-trip through the user stack:
+
+| Register | Role |
+|:---|:---|
+| `RAX` | Call number |
+| `RDI` | Argument 1 |
+| `RSI` | Argument 2 |
+| `RDX` | Argument 3 |
+| `R8` | Argument 4 |
+| `R9` | Argument 5 |
+| `RAX` (out) | Return value; `-1` for an unknown number |
+
+: Syscall register convention {#tbl-syscall-regs}
+
+Five arguments is not arbitrary: `RCX` and `R11` are destroyed by the `SYSCALL` instruction itself (the CPU uses them to save `RIP` and `RFLAGS`), so they are unavailable as inputs. That leaves exactly five general-purpose registers that the caller can supply without first spilling to memory.
+
+## Enabling the Mechanism
+
+Three model-specific registers must be programmed once, at boot:
+
+```rust
+pub fn init_reg() {
+    Star::write(user_code, user_data, kernel_code, kernel_data)
+        .expect("Failed to do STAR register writing");
+    LStar::write(VirtAddr::new(syscall_entry as *const () as u64));
+    SFMask::write(RFlags::DIRECTION_FLAG);
+}
+```
+
+| MSR | Value | Why |
+|:---|:---|:---|
+| `STAR` | the four GDT selectors | Tells the CPU which `CS`/`SS` to load on `SYSCALL` and on `SYSRET` |
+| `LSTAR` | `&syscall_entry` | The target `RIP` of every `SYSCALL` |
+| `SFMask` | `RFLAGS.DF` | Clears the direction flag on entry, so `REP MOVS` in the kernel is guaranteed forward |
+
+: Syscall-related MSRs {#tbl-syscall-msrs}
+
+`SFMask` is the least obvious of the three. The kernel cannot assume a user process left `DF` clear — `STD` is an unprivileged instruction — and a stray `DF` would make any string operation in the dispatcher run backwards. Masking it in hardware, on entry, is cheaper and more reliable than clearing it in software after the fact.
+
+## The Entry Stub
+
+`syscall_entry` is a `#[unsafe(naked)]` function: the compiler emits no prologue, because the prologue *is* the ABI. In order:
+
+```asm
+push rbp
+mov  rbp, rsp
+push rbx / rcx / rdx / rsp / rbp / rsi / rdi
+push r8 / r9 / r10 / r11 / r12 / r13 / r14 / r15
+
+mov  r14, rsp            ; user stack pointer
+mov  r15, cr3            ; user page table
+mov  r13, 0x100000
+mov  cr3, r13            ; switch to the kernel PML4
+mov  rsp, 0xffff80004007f000
+push r14                 ; stash user rsp on the kernel stack
+push r15                 ; stash user cr3
+
+mov  rcx, r8             ; re-arrange for System V
+mov  r8,  r9
+call syscall_handler
+
+pop  r15
+pop  r14
+mov  rsp, r14
+mov  cr3, r15
+; … restore all saved registers …
+pop  rbp
+sysretq
+```
+
+Five things in that sequence are load-bearing.
+
+**The user context is saved before `CR3` changes.** Registers survive a table switch, but the *stack* does not: the moment `CR3` points at the kernel `PML4`, the user stack may no longer be mapped. Every push after the switch must therefore land on the kernel stack, and every value that came from the user must already be in registers.
+
+**`0x100000` is hard-coded.** The kernel `PML4` is at a fixed physical address. This is the same constant used by the scheduler's switch (@sec-scheduling) and by creation's copy source (@sec-process-creation) — three places, one number, no variable in between.
+
+**`0xFFFF80004007F000` is a single, shared stack.** Not per-process. The dispatcher has no idea which process it is serving until it has looked at the call number, so it cannot select a per-process stack first. The consequence is that a syscall in progress must not be interrupted by something that itself performs a syscall — the stack would be reused mid-frame.
+
+**The ABI is re-arranged, not preserved.** `R8` moves to `RCX` and `R9` moves to `R8`, because the Rust handler is a normal System V function expecting $(r_{\mathit{di}},\, r_{\mathit{si}},\, r_{\mathit{dx}},\, r_{\mathit{cx}},\, r_{\mathit{8}})$. Skipping this step silently shifts every argument from the fourth onward — a bug that looks like "argument 4 and 5 are garbage" rather than like an ABI mismatch.
+
+**`SYSRETQ` depends on `RCX` and `R11`.** They were saved on entry (by the CPU, before the stub ran) and restored before the return, so at `sysretq` time `RCX` holds the user `RIP` and `R11` the user `RFLAGS`. This is the one place where the stub relies on the CPU having written those registers: the saved values are not "extra registers to preserve", they are the return address.
+
+## The Dispatcher
+
+```rust
+pub extern "C" fn syscall_handler(arg1: u64, arg2: u64, arg3: u64, arg4: u64, arg5: u64) -> i64
+```
+
+The number and the user table are recovered from registers, not from arguments:
+
+```rust
+unsafe { asm!("nop", out("rax") call_num, out("r15") user_table) }
+```
+
+`RAX` is not part of the System V argument list, so it survives as a live register through the call; `R15` is callee-saved and the stub has not restored it yet, so it still holds the user's `CR3`. Reading both with a `nop` is the cheapest way to make the compiler materialise them as values rather than assume they are clobbered.
+
+Then the lookup:
+
+```rust
+let binding = SYSCALL.read();
+let syscall = binding.iter().find(|s| s.sysnum == call_num);
+if syscall.is_none() { return -1; }
+```
+
+A missing number returns `-1` immediately, with no attempt to unwind differently — the stub's epilogue restores the user context exactly as it would for a successful call.
+
+## Entering the Handler
+
+For a hit, the dispatcher performs a second context switch, this time into the *registrant's* world:
+
+```rust
+asm!(
+    "mov cr3, {table}",
+    "push rbp",
+    "mov rbp, rsp",
+    "mov rsp, {stack}",
+    "push rbp",
+    "mov r15, {user_table}",
+    "call {entry}",
+    "pop rsp",
+    "pop rbp",
+    ...
+);
+```
+
+The argument registers are loaded in the same block (`rdi`, `rsi`, `rdx`, `rcx`, `r8`), so the handler receives them in System V order with no further shuffling.
+
+`R15` is overwritten with the *user's* table before the call. That is a channel: a handler that wants to touch the caller's memory (copying a buffer in, for instance) can read `R15` and switch `CR3` itself, without the kernel having to expose a helper. It is also a hazard — a handler that clobbers `R15` without saving it corrupts the return path, because the stub restores `R15` from the value it stashed.
+
+## The Full Picture
+
+| Transition | `CR3` | `RSP` |
+|:---|:---|:---|
+| user code | user table | user stack |
+| `syscall_entry`, pre-switch | user table | user stack |
+| `syscall_entry`, post-switch | `0x100000` (kernel) | `0xFFFF80004007F000` |
+| inside handler | registrant's table | registrant's stack |
+| back in `syscall_entry` | `0x100000` | `0xFFFF80004007F000` |
+| after `sysretq` | user table | user stack |
+
+: Table and stack across a syscall {#tbl-syscall-transitions}
+
+Four table switches per call in the worst case (user → kernel → handler → kernel → user), each invalidating TLB entries not covered by PCID. This is the performance cost of mediation, and it is measured per call rather than amortised — the reason latency-sensitive drivers are expected to batch work rather than issue one call per register access.
+
+::: {.callout-important}
+The shared dispatcher stack makes syscalls non-reentrant. If a timer interrupt fires while the dispatcher is running and the scheduler switches to another process, that process may issue a syscall and push onto the same stack, overwriting the first frame. The safe discipline is that the dispatcher must run with interrupts disabled, or must not be preemptible; current revisions rely on the short duration of the path rather than on an explicit guard, which is a latent bug worth fixing before the table grows long enough to make dispatches slow.
+:::

@@ -1,0 +1,76 @@
+# Termination and Resource Reclamation {#sec-termination}
+
+## The Removal Path
+
+```rust
+pub fn remove(proctype: ProcType, index: usize) -> Result<(), Error>
+```
+
+Removal is the exact inverse of creation, but it is *not* symmetric in cost: creation allocates one contiguous run per section, while removal must walk a whole page table and free what it finds.
+
+```rust
+fn remove_normal(index: usize) -> Result<(), Error> {
+    if index >= MAX_PS { return Err(Error::InvalidIndex); }
+    let mut table = NORMAL_PROCESS.write();
+    let proc = &mut table.process[index];
+    if !proc.present { return Err(Error::ProcessNotExist); }
+
+    let pml4 = unsafe { &mut *(proc.table_addr as *mut PageTable) };
+    let mut mapper = unsafe { MappedPageTable::new(pml4, IdentityPageTableMapper) };
+    unsafe { mapper.clean_up(&mut *FRAME_ALLOCATOR.lock()) }
+
+    proc.remove();
+    NORMAL_QUEUE.lock().retain(|item| *item != index);
+    Ok(())
+}
+```
+
+## Order of Operations, and Why
+
+The order below is the only safe one; each step assumes the previous has completed.
+
+1. **Validate the index** against `MAX_PS`, because a caller-supplied index is untrusted;
+2. **Check `present`**, because a slot that has already been freed has a stale `table_addr` pointing at frames the allocator may have handed to somebody else. Walking it would corrupt an unrelated process's page tables;
+3. **Take the write lock on the table**, so no concurrent creation can install into the same slot during cleanup;
+4. **Walk and free** through `clean_up`, which unmaps every entry and returns frames to the allocator;
+5. **Clear `present`**, making the slot reusable;
+6. **Remove the index from the queue**, so the scheduler cannot pick a dead process before it notices the slot is empty.
+
+::: {.callout-important}
+Step 6 is `retain`, not a search-and-swap. A process may appear in the queue exactly once under current code, but the `Vec` has no such invariant enforced; `retain` is order-preserving and idempotent, so it tolerates a duplicate without disturbing the others.
+:::
+
+## What Cleanup Actually Frees
+
+`clean_up` on a `MappedPageTable` unmaps and deallocates every leaf entry reachable from the root. For a process created by @sec-process-creation that means:
+
+| Region | Frames freed | Notes |
+|:---|:---|:---|
+| Section pages | yes | one contiguous run per section, but `clean_up` frees per page |
+| Stack | yes | two pages |
+| `PML4` frame itself | yes | the frame holding the root table |
+| Intermediate tables | yes | `PDPT`, `PD`, `PT` |
+| `PDPT_HPROC_ADDR` / `PDPT_HIGH_ADDR` subtree | **no** | shared with every other process of the domain; freeing it would break the kernel |
+
+: What termination reclaims {#tbl-reclaim}
+
+The last row is the reason creation grafts a *shared* subtree rather than building a private one. If each process owned its upper-half subtree, termination could free it; since the subtree is shared by design, termination must leave it alone, and the page-table walk has to know the difference. `clean_up` does not know — it walks whatever the `PML4` says — which is why the graft points at a subtree whose *content* is kernel-owned and whose pages are flagged so that the allocator will not hand them out twice.
+
+## Errors
+
+| `Error` | Condition | Caller action |
+|:---|:---|:---|
+| `InvalidIndex` | `index >= MAX_PS` | programming error; index came from somewhere it should not have |
+| `ProcessNotExist` | `present == false` | race, or double-kill; treat as benign |
+
+: Termination errors {#tbl-term-errors}
+
+`ProcessNotExist` is the interesting one: it is returned for a *double* removal, which is a normal outcome when two paths race to kill a process. A caller that treats it as a hard error will crash on a benign condition, so the recommended handling is to ignore it and continue.
+
+## Known Gaps
+
+Three limitations are recorded here rather than discovered later:
+
+- **No reaping of a running process's kernel stack.** If a process is terminated while it is the current one, `CURRENT_ID` still refers to its index until the next switch. The kernel stack it was using is not freed separately, because the fixed syscall stack (@tbl-vas-layout) is shared and must not be freed at all;
+- **No frame rollback on a failed creation.** As noted in @sec-process-creation, a creation that fails at step 5 or 6 leaks the frames allocated in step 3;
+- **No zombie/exit-code state.** `remove` takes the slot back immediately; there is no way for a parent to observe how a child exited. The `proc:/` service described in the kernel's IPC notes has an `Exit` message and a `Wait` message marked unimplemented, which is the intended venue for this, not `remove`.

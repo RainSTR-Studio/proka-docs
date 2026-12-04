@@ -1,0 +1,73 @@
+# Security and Design Notes
+
+## What the Mechanism Guarantees
+
+Four guarantees hold structurally — not because code checks them on every call, but because there is no path that violates them:
+
+1. **Only drivers can register.** Registration arrives as a drvcall from a process the kernel classified as `ProcType::Driver` at load time (@sec-process-creation);
+2. **A caller cannot choose whose address space it enters.** `page_table` and `stack` come from the registration record, and the record was written by the registrant at registration time;
+3. **A driver cannot map another driver's devices.** BAR mapping is performed by the kernel, into the registrant's table, using a `did` the kernel derived (@sec-drvcall-did);
+4. **An unknown number fails closed.** `-1`, no fallback, no default handler.
+
+## What It Does Not Guarantee
+
+The honest list is longer, and belongs in the documentation rather than in a future CVE:
+
+| Gap | Consequence |
+|:---|:---|
+| No argument validation | The dispatcher passes five `u64`s through unexamined; every handler must validate its own inputs |
+| No pointer validation | A `u64` argument may be a pointer into the caller's space, and only the handler knows how to check it |
+| No ownership check on `sysnum` collisions | First registrant wins; a later driver cannot take over a number |
+| No unregistration | A dead driver leaves a table entry pointing at freed page tables |
+| Shared dispatcher stack | Syscalls are non-reentrant on one CPU |
+| No call-site identity check | A handler cannot tell which process called it, except indirectly through `R15` |
+
+: Known security gaps {#tbl-security-gaps}
+
+### The `R15` Channel
+
+`R15` is loaded with the *caller's* page table before the handler runs (@sec-syscall-invocation). This is the only mechanism by which a handler can access caller memory, and it is also the one place where a handler could be tricked:
+
+- A handler that trusts a pointer argument and switches `CR3` to `R15` to dereference it is dereferencing an address that the *caller* chose. It is safe only if the handler also validates that the address lies inside the caller's mapped range — which requires walking the caller's page table, which the handler has, since it just loaded it;
+- A handler that reads a pointer argument but stays in its own address space is simply reading garbage, which is a bug but not a vulnerability.
+
+The general rule, worth stating because it will be re-derived by everyone who writes a handler: **switch to the caller's table only for the specific, bounded copy, and switch back immediately.**
+
+## Isolation, Precisely
+
+The claim "a driver cannot crash the kernel" needs a precise form to be useful. What the page tables actually enforce:
+
+$$
+\mathit{reachable}(p) = \{\,\mathit{va} \mid \mathit{PML4}_p[\mathit{idx}(\mathit{va})] \neq 0\,\}
+$$
+
+For a driver process $p$, that set contains its own sections, its stack, its BAR mappings, and the upper-half windows the kernel exposes. It does **not** contain the kernel's `PML4` frame, another driver's sections, or any normal process's memory.
+
+What it *does* contain is the kernel's fixed windows — `0xFFFF800000000010` (image), `0xFFFF80004007F000` (syscall stack), `0xFFFF8000005FFFF0` (boot stack). Those are mapped `PRESENT` and, in the current layout, **writable** in a driver's address space. A ring-0 driver can therefore write to the kernel image.
+
+::: {.callout-important}
+This is the one place where the isolation guarantee does not hold as strongly as the prose in *Part I* implies. A driver runs at ring 0 with the kernel image mapped writable; a malicious driver can patch the dispatcher and escalate. Tightening this means mapping the kernel image read-only (except its `.data`) in DPD address spaces, and it is a page-table change, not a policy change — the infrastructure is already there, the flags are not.
+:::
+
+## Performance, Honestly
+
+Every call costs a minimum of two `CR3` writes (user → kernel, kernel → handler) and two more on the way back. Without PCID, each write flushes non-global TLB entries. The measured consequences:
+
+- **Per-call overhead dominates for trivial operations.** A one-byte console write pays the full switch cost;
+- **The linear scan adds $O(n)$** in the number of registered entries (@tbl-security-gaps);
+- **Batching is the intended mitigation**, and the `console:/` service's `Write` (one call, whole string) versus `Putc` (one call, one byte) is exactly this trade made explicit in the API.
+
+The design does not attempt to hide this. What it does is keep the table small enough that a scan is cheap, and keep the entry stub short enough that the switch is the cost rather than the bookkeeping.
+
+## Future Work
+
+In rough order of value:
+
+1. **Map the kernel image read-only in DPD tables.** Closes the ring-0 escape described above;
+2. **Add `deregister` tied to driver removal.** Requires the termination path (@sec-termination) to consult the table before running `clean_up`;
+3. **Hash the table.** Turns lookup from $O(n)$ into $O(1)$, and makes the table safe to grow;
+4. **PCID support.** Removes the TLB flush from each switch, which is the single largest win available;
+5. **Per-entry capability metadata.** Records which process registered an entry, so a handler can be told who called it without relying on `R15`;
+6. **A stable numbering manifest.** A generated header of well-known numbers, so userspace does not hard-code magic values.
+
+None of these change the ABI in a way that breaks existing drivers, which is why they can be sequenced rather than designed together.

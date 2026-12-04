@@ -1,0 +1,24 @@
+# Process Model
+
+## Lead-in {.unnumbered .unlisted}
+This part generally describes:
+
+- why ProkaOS runs two kinds of process instead of one;
+- what a process actually is in the kernel — which fields exist, and which of them are architecture dependent;
+- how an executable on disk becomes a runnable process, step by step;
+- how the address space is laid out, and which parts of it are shared between domains;
+- how the scheduler moves control from one process to the next, and what happens when one dies.
+
+Some tips of reading this part:
+
+1. The two domains are not two schedulers. There is one scheduler that alternates between two queues; reading this part with that in mind prevents a lot of confusion later;
+2. Every address in this part is a *virtual* address unless it is explicitly called physical. The loader's numbers in *Part III* are physical, and mixing them up is the most common error when reading the source.
+
+---
+
+This part is intended for:
+
+- **Kernel developers** working on scheduling, memory management or process creation;
+- **Driver developers** who need to know what the kernel guarantees about their address space;
+- **Porters** bringing ProkaOS to a new architecture, who must implement the same model with different register sets;
+- **Security reviewers** evaluating whether the driver/kernel split actually holds at the page-table level.

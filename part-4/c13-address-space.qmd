@@ -1,0 +1,71 @@
+# Address Space Layout {#sec-address-space-layout}
+
+## The Canonical Split
+
+x86_64 in 4-level paging splits the 48-bit virtual space into two halves at `0x0000800000000000`. ProkaOS uses the boundary as a policy line, not merely a hardware artefact:
+
+- **Lower half** — anything a process may touch with its own pointers: code, data, stack, heap;
+- **Upper half** — kernel-owned windows: the kernel image, kernel-only stacks, and any fixed device window such as the framebuffer.
+
+The graft performed during creation (@sec-process-creation, step 4) writes `PML4[256]`, which is the first slot of the upper half, and points it at a subtree chosen by domain. Everything else in the `PML4` starts zeroed, so an address is reachable after creation only because the loader put it there.
+
+$$
+\mathit{idx}_{\mathit{pml4}}(a) = \left\lfloor \frac{a}{2^{39}} \right\rfloor \bmod 512
+$$
+
+Any address in the upper half therefore has $\mathit{idx}_{\mathit{pml4}} \geq 256$. The two domain subtrees both hang at index 256, which is why exactly one of them can be present at a time — the slot is a single pointer, and the domain decides where it points.
+
+## The Layout
+
+| Range | Size | Content | Normal process | Driver process |
+|:---|:---|:---|:---|:---|
+| `0x0000000000020000` … | per image | PKE sections, packed from `0x200000` upward | mapped, `USER_ACCESSIBLE` | mapped, kernel-only |
+| `0x0000000180000000` | — | Heap base (`heap_bottom`) | grows upward via `heap_range` | same |
+| `0x00007FFFFFFFE000` … `0x0000800000000000` | 8 KiB | Process stack | mapped, `USER_ACCESSIBLE`, NX | mapped, NX |
+| `0xFFFF800000000000` … | — | Upper-half subtree base | via `PDPT_HIGH_ADDR` | via `PDPT_HPROC_ADDR` |
+| `0xFFFF800000000010` | image | Kernel entry / image start | present | present |
+| `0xFFFF80004007F000` | — | Kernel syscall stack | present | present |
+| `0xFFFF8000005FFFF0` | — | Boot stack top | present | present |
+| `0xFFFFE00000000000` | mode | Framebuffer window | present, writable | present, writable |
+
+: Virtual layout as seen from a freshly created process {#tbl-vas-layout}
+
+Two entries in that table are worth pulling out, because they are the ones most often misread as "kernel internals leaking into user space".
+
+**`0xFFFF80004007F000`** is the stack the syscall entrypoint switches to before calling into the dispatcher. It is a single fixed stack, not per-process, and it is reachable from every address space because the dispatcher must run before it knows which process it is serving. Its consequence is that syscall handling is non-reentrant on a single CPU — a real limitation, discussed in *Part V*.
+
+**`0xFFFF8000005FFFF0`** is the boot stack the loader handed over (@sec-bootinfo). The kernel relocates to its own stack early, but the address stays mapped because the loader's page tables are still the substrate the kernel builds on.
+
+## Why the Framebuffer Sits at a Fixed Virtual Address
+
+The loader maps the linear framebuffer at `0xFFFFE00000000000` on **both** boot paths. The physical base differs per machine and per mode; the virtual base never does.
+
+The reason is that it removes boot-mode awareness from every consumer. A graphics driver, a panic handler, a boot splash — none of them need to ask "did we come up through BIOS or UEFI to find the framebuffer?" They read `v_fb.addr` from `BootInfo`, and that value is already the constant above, because the loader normalised it.
+
+$$
+a_{\mathit{fb, virt}} = \mathtt{0xFFFFE00000000000}, \qquad a_{\mathit{fb, phys}} = v_{\mathit{fbootinfo}.\mathit{framebuffer}.\mathit{raw}}
+$$
+
+This is also why the failure mode in @sec-uefi-chain is a fault on the first pixel write rather than a boot failure: the window is a loader responsibility, and a partial implementation of the UEFI path can produce a `BootInfo` that is entirely valid except for a missing mapping.
+
+## Sharing Rules
+
+The layout is identical in structure across domains, but three rules decide what is actually shared:
+
+1. **Nothing is shared between two processes of the same domain.** Each creation copies the kernel `PML4` and zeroes it, so two normal processes have two disjoint `PDPT_HIGH_ADDR` subtrees, and likewise for two drivers;
+2. **Nothing is shared between domains.** A normal process cannot reach `PDPT_HPROC_ADDR`, and a driver cannot reach `PDPT_HIGH_ADDR` — the two subtrees are never both grafted into one `PML4`;
+3. **Upper-half windows are shared by mapping, not by pointer.** The kernel image and the fixed stacks exist at the same virtual addresses in every address space because every address space inherits the same subtree content, not because a pointer is passed around.
+
+::: {.callout-note}
+Rule 3 is what makes a syscall possible without copying: the dispatcher's code, stack and data are already at known addresses in the caller's address space, so after `CR3` is switched to the kernel table, the same virtual addresses still resolve — only now against kernel-owned page tables.
+:::
+
+## Guarding Against Growth
+
+The layout leaves deliberate gaps rather than placing regions back to back:
+
+- Between the last mapped section page and the stack there is no mapping at all, so a runaway stack or a wild section index hits an unmapped page instead of another process's data;
+- The heap starts at `0x180000000`, far above any plausible section image, so `brk` growth cannot collide with code;
+- The stack is two pages with `NO_EXECUTE`; the pages below it are unmapped, which is what turns stack overflow into a page fault rather than a silent overwrite.
+
+None of these gaps are *guard pages* in the Linux sense — there is no special page-table entry marking them, and no signal is raised. They are simply absent mappings, and their diagnostic value comes from the fault address being recognisable.

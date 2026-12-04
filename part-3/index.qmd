@@ -1,0 +1,23 @@
+# Proka Bootloader
+
+## Lead-in {.unnumbered .unlisted}
+This part generally describes:
+
+- why ProkaOS ships its own bootloader instead of GRUB or limine;
+- the two boot chains (legacy BIOS and UEFI) and what each of them has to do;
+- the boot information contract between the bootloader and the kernel;
+- how to build the bootloader and how a bootable disk is laid out.
+
+Some tips of reading this part:
+
+1. The bootloader is the only component that runs before the kernel exists, so every address it touches is a physical one. Keep that in mind whenever a number looks suspiciously fixed;
+2. The boot information contract is a **binary ABI**. Kernel and bootloader must agree byte for byte; there is no version negotiation beyond the kernel header described in @sec-kernel-header.
+
+---
+
+This part is intended for:
+
+- **Kernel developers** who need to know exactly what the bootloader hands over and where it is;
+- **Bootloader contributors** who want to add a boot mode, a filesystem or a device;
+- **Platform porters** who plan to target a machine without UEFI (or without CSM);
+- **People debugging an early triple fault**, who need to know which stage owns the GDT, the page tables and the stack.

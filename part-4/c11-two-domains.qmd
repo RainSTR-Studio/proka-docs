@@ -1,0 +1,59 @@
+# The Two Process Domains
+
+## The Problem Being Solved
+
+A monolithic kernel runs drivers in ring 0, in the kernel's own address space. A buggy driver does not crash itself — it corrupts the kernel's heap, its page tables, or its scheduler state, and the failure surfaces somewhere unrelated. Every driver is effectively a kernel component, whether or not it was written as one.
+
+ProkaOS takes the opposite bet: **drivers are processes, not kernel modules**. They run in their own address space, with their own stack, and they reach the kernel only through an explicit call gate. A driver that dereferences a wild pointer kills itself, and the kernel survives to log it.
+
+## The Two Domains
+
+| | **NPD** (Normal Process Domain) | **DPD** (Driver Process Domain) |
+|:---|:---|:---|
+| Selected by | `ExecMode::UserApp` (`0x00`) | `ExecMode::CoreDrv` (`0x01`) |
+| Privilege level | ring 3 | ring 0 |
+| Code selector | `GDT.user_code` | `GDT.kernel_code` |
+| Data selector | `GDT.user_data` | `GDT.kernel_data` |
+| Page table half | `PDPT_HIGH_ADDR` | `PDPT_HPROC_ADDR` |
+| Pages marked `USER_ACCESSIBLE` | yes | no |
+| May invoke syscall / drvcall | yes | yes |
+| May register syscall / drvcall | no | yes |
+| Stack top | `0x7FFFFFFFF000` | `0x7FFFFFFFF000` |
+| Entry `RIP` | `0x200000` | `0x200000` |
+
+: Comparison of the two process domains {#tbl-domains}
+
+Both domains use the **same** stack top and the **same** entry address, because their address spaces are structurally identical: both are built from the same PKE layout, page by page, and both start executing at the first byte of the first executable section. What differs is which page-table subtree is grafted into `PML4[256]` and whether the `USER_ACCESSIBLE` bit appears in the mapping flags.
+
+## Why Ring 0 for Drivers
+
+Running a driver in ring 0 sounds like a contradiction of the "separate driver from kernel" goal. It is not, and the reasoning is worth stating explicitly because it is the least intuitive decision in the model.
+
+Drivers must touch hardware: MMIO registers, DMA buffers, interrupt controllers. On x86_64, `IN`/`OUT`, `WRMSR` and `LGDT` are privileged instructions; there is no unprivileged way to program a PCIe BAR. Putting a driver in ring 3 would mean the kernel has to proxy every register access, which turns each driver into an IPC client and destroys the performance of any latency-sensitive device.
+
+So the separation is **spatial, not numerical**:
+
+- The driver cannot see the kernel's page tables — `PML4[256]` for DPD points at `PDPT_HPROC_ADDR`, a subtree that contains only the driver's own mappings plus the two windows the driver legitimately needs;
+- The driver cannot see other drivers' memory — each driver has its own `PML4`, copied and then zeroed;
+- The driver cannot see normal processes' memory — those live under `PDPT_HIGH_ADDR`, a different subtree entirely.
+
+A driver with ring 0 but no view of the kernel is still contained: it can execute privileged instructions on its own mappings, and nothing else. The blast radius is its own address space.
+
+::: {.callout-note}
+"Ring 0" here means the CPU will not fault on privileged instructions. It does **not** mean the driver can rewrite the kernel's `PML4`. The only writable path from a driver's `PML4[256]` leads into `PDPT_HPROC_ADDR`, which is a private subtree. The kernel's own `PML4` is a different physical frame entirely and is never mapped into a driver's address space.
+
+In actual kernel development, a machine code check is required for driver loading - That's a way to prevent malicious driver break the whole OS's context. See also @sec-pm-load-pke
+:::
+
+## Consequence: Page-Table Switching Is the Cost
+
+Every switch between a normal process and a driver flips `CR3`, and every flip invalidates the TLB (unless PCID is used, which current revisions do not). This is the performance limitation already acknowledged in *Part I*. The mitigation is scheduling policy rather than hardware: the scheduler drains one domain's queue before moving to the other, so consecutive same-domain switches do not pay the cost twice (@sec-scheduling).
+
+## What "Domain" Does Not Mean
+
+Two clarifications, both of which have caused confusion in review:
+
+- A domain is **not** a separate scheduler, separate ID space, or separate address-space layout. It is a flag on a process plus a different binding in the page tables;
+- A domain is **not** fixed at build time. `ExecMode` comes from the PKE header, so whether a given binary runs as a driver is a property of the file, checked by the kernel at load time — not a compile-time constant.
+
+The second point has a security implication: the kernel must not trust `ExecMode` blindly. @sec-process-creation describes where the value is read and what else is validated before it is acted upon.

@@ -1,0 +1,97 @@
+# Building and Disk Layout
+
+## Toolchain
+
+The bootloader is not a single-language project, and pretending otherwise causes more build failures than any code bug:
+
+| Component | Needed for | Debian/Ubuntu | Arch |
+|:---|:---|:---|:---|
+| `nasm` | stage 1–3 assembly | `apt install nasm` | `pacman -S nasm` |
+| `gcc` | stage 3 (`main.c`) | `apt install gcc` | `pacman -S gcc` |
+| `make` | orchestrating all stages | `apt install make` | `pacman -S make` |
+| Rust nightly | stage 4 and the UEFI application | `rustup` | `rustup` |
+
+: Build dependencies {#tbl-build-deps}
+
+The Rust side needs two targets and one component:
+
+```bash
+rustup component add rust-src
+rustup target add x86_64-unknown-none x86_64-unknown-uefi
+```
+
+`rust-src` is required because both the loader core and the UEFI application are `no_std` and rebuild `core` with the nightly `-Z build-std` path. `i686-unknown-none` is used by the legacy stage 4 configuration and comes from a custom target JSON committed in `legacy/stage4/`.
+
+## Targets
+
+```bash
+make          # both BIOS and UEFI
+make legacy   # BIOS only
+make uefi     # UEFI only
+```
+
+All artefacts land in `output/`:
+
+| File | Origin | Purpose |
+|:---|:---|:---|
+| `pkldr` | stages 2–4 concatenated | BIOS payload, must be at the partition root |
+| `bootx64.efi` | `uefi/` target | UEFI application, goes to `EFI/Boot/` |
+
+: Build artefacts {#tbl-build-artefacts}
+
+::: {.callout-note}
+`pkldr` is a single file by design. Keeping the four stages in one image means the BIOS chain never has to seek for a second file, which keeps the raw-sector loader in stage 1 trivially small.
+:::
+
+## Disk Layout
+
+A bootable ProkaOS disk is a FAT32 partition, type **`0x91`**, with the following root:
+
+```
+/mnt/
+├── EFI
+│   └── Boot
+│       └── bootx64.efi
+├── initprt.img
+├── NvVars
+├── pkldr
+└── proka-kernel
+```
+
+| Entry | Required | Notes |
+|:---|:---|:---|
+| `EFI/Boot/bootx64.efi` | UEFI only | The removable-media default path; firmware finds it without a boot entry |
+| `pkldr` | BIOS only | Root of the partition, not a subdirectory |
+| `proka-kernel` | always | Header must satisfy @tbl-kernel-header |
+| `initprt.img` | optional | Initial ramdisk for early userspace |
+| `NvVars` | optional | Firmware variable store, kept for portability of the image |
+
+: Required root entries {#tbl-disk-layout}
+
+There is no `boot/` subdirectory and no configuration file: the bootloader has nothing to configure. A machine either finds `pkldr` at the root or fails, and the absence of a menu is the absence of a whole class of "which entry did it pick" bugs.
+
+## Write-Out Procedure
+
+The procedure that reliably produces a bootable image:
+
+1. Create the FAT32 partition and set its type to `0x91`;
+2. Copy `bootx64.efi` into `EFI/Boot/`;
+3. Copy `pkldr` and `proka-kernel` into the root;
+4. For BIOS machines, ensure the partition is marked active in the MBR and that stage 1 is installed into the MBR itself;
+5. Boot with the firmware in the mode you intend to test — do **not** leave CSM enabled while testing the UEFI path, because some firmwares silently fall back and mask a broken `bootx64.efi`.
+
+::: {.callout-tip}
+Testing both paths on one image is possible and useful: put `bootx64.efi`, `pkldr` and `proka-kernel` on the same partition, then toggle CSM/legacy boot between runs. The two paths share `proka-kernel` and never share control flow, so a failure in one does not hide a failure in the other.
+:::
+
+## Troubleshooting Map
+
+| Symptom | Most likely cause |
+|:---|:---|
+| Nothing happens after firmware splash | stage 1 not installed in the MBR, or partition not active |
+| Immediate reboot loop | stage 2 could not read `pkldr`; sector arithmetic does not match the on-disk layout |
+| Triple fault at the far jump | GDT not loaded, or the code selector is not `0x8` |
+| Blank screen, kernel alive | framebuffer window `0xffffe00000000000` unmapped |
+| UEFI returns to firmware menu | `bootx64.efi` not at `EFI/Boot/`, or secure boot rejected the unsigned image |
+
+: Common early-boot failures {#tbl-boot-troubleshooting}

@@ -53,6 +53,8 @@ Each field's descriptions:
 | `name` 	| `[u8; 32]` 	| yes 	| App name. Limited to 32-bytes long, NUL byte (`\0`) not needed. 	|
 | `reserved` 	| `[u8; 20]` 	| yes 	| Reserved fields for further features.		|
 
+: Field descriptions of `Header` {#tbl-pke-hdr}
+
 ### `ExecMode` {#sec-pke-header-execmode}
 The `ExecMode` is defined as follow (1):
 
@@ -77,6 +79,8 @@ Since this is based on bits, each bits' field is defined as following:
 | Mode select 	| `0` 	| `0`=UserApp, `1`=Coredrv 	|
 | Reserved 	| `1..7` 	| Reserved, shall be ignored 	|
 
+: Field descriptions of `ExecMode` {#tbl-pke-hdr-mode}
+
 ## Definitions of PKE Section Elements
 
 ### `SectionIndex`
@@ -97,6 +101,8 @@ Field explanations:
 |---	|---	|---	|---	|
 | `base` 	| `u32` 	| yes 	| The base offset of `SectionHeader` 	|
 | `name_len` 	| `u32` 	| yes 	| The length of section name. NUL byte (`\0`) is not included. 	|
+
+: Field descriptions of `SectionIndex` {#tbl-pke-secidx}
 
 ### `SectionHeader` {#sec-pke-section-hdr}
 Code definitions (16):
@@ -123,6 +129,8 @@ Field explainations:
 | `size` 	| `u32` 	| yes 	| Size of this section. 	|
 | `_pad2` 	| `u32` 	| no 	| Padding field #2. 	|
 
+: Field descriptions of `SectionHeader` {#tbl-pke-sechdr}
+
 ### `SectionFlags` {#sec-pke-section-flags}
 Code definitons (1):
 
@@ -130,7 +138,7 @@ Code definitons (1):
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Pod, Zeroable)]
 pub struct SectionFlags(u8);
 
-impl ExecMode {
+impl SectionFlags {
     pub const LOADABLE: Self = 1;
     pub const EXECABLE: Self = 1 << 1;
 }
@@ -148,3 +156,4 @@ Field explanation:
 | `EXECABLE` 	| `1` 	| `0`=Not execable, `1`=Execable 	|
 | Reserved 	| `2..7` 	| Reserved bits, shall be ignored. 	|
 
+: Field descriptions of `SectionFlags` {#tbl-pke-secflags}

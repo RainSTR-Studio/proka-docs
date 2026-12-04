@@ -1,0 +1,67 @@
+# Overview of the Proka Bootloader
+
+## What a Bootloader Has to Do
+
+The `proka-bootloader` ([repository](https://github.com/RainSTR-Studio/proka-bootloader), [crate](https://docs.rs/proka-bootloader/latest/proka_bootloader/)) has exactly four responsibilities, and it refuses to grow beyond them:
+
+1. Leave the firmware in a state nobody else will need again (services released, interrupts quiesced);
+2. Build a page table hierarchy good enough to reach the higher-half kernel window;
+3. Collect the physical facts the kernel cannot discover on its own — memory map, framebuffer geometry, ACPI RSDP;
+4. Write those facts to an agreed physical address and jump to a fixed virtual address.
+
+Everything else — device enumeration, PCI, APIC setup, SMP bring-up — belongs to the kernel. A bootloader that starts initialising hardware becomes a second kernel, and then both of them have to agree about the same hardware, which is exactly the class of bug this design avoids.
+
+For the history of why *multiboot2* and *limine* were dropped, see *Part I: Basic Architecture Overview*.
+
+## Two Boot Modes, One Contract
+
+The bootloader supports two firmware interfaces. They share the loader core (`loader_main`) and the boot information layout, and differ only in how they reach 64-bit mode and where they harvest information.
+
+| Aspect | Legacy (BIOS) | UEFI |
+|:---|:---|:---|
+| Entry vector | `0x7C00`, real mode, 16-bit | `bootx64.efi`, long mode, 64-bit |
+| Firmware services after hand-over | none | `ExitBootServices` first |
+| Mode transitions the loader performs | real → protected → long mode | none |
+| GDT | built by the loader | inherited from firmware, reloaded by the loader |
+| Framebuffer discovery | VBE (`VBEInfo` block staged by stage 2) | GOP via `GraphicsOutput` protocol |
+| Memory map source | `INT 0x15, EAX=0xE820` | `GetMemoryMap` boot service |
+| ACPI RSDP | searched, then staged at `0x10100` | read from the configuration table |
+| Media | raw sectors (`pkldr` read from the root directory) | FAT32 file via the firmware's own loader |
+
+: Comparison of the two supported boot modes {#tbl-boot-modes}
+
+Both paths converge on the same exit condition: `BootInfo` at physical `0x10000`, kernel entry at `0xffff800000000010`.
+
+## The Loader Core
+
+The part that is shared lives in the `library` crate, behind the `loader_main` feature. Kernel builds do **not** enable it: the crate exists twice in effect, once as the loader's own code and once as a pure data-contract crate the kernel consumes.
+
+```rust
+// library/src/lib.rs, simplified
+pub mod header;                       // kernel header, the PKNL magic
+pub mod memory;                       // MemoryMap / MemoryEntry / MemoryType
+pub mod output;                       // Framebuffer
+#[cfg(feature = "loader_main")]
+pub mod loader_main;                  // the loader itself: get_memory_map(), loader_main()
+```
+
+`loader_main(bootmode)` is the single entry point of the whole bootloader. Everything downstream of it — the GDT load, the final `jmp rax`, the stack switch — is common code, which means any change to the hand-over procedure is made once and applies to both firmware paths.
+
+## Deliverables
+
+A build produces two mutually exclusive artefacts plus one shared payload:
+
+- `bootx64.efi` — the UEFI application (target `x86_64-unknown-uefi`);
+- `pkldr` — the BIOS stages 2 through 4, produced from assembly, C and Rust (target `x86_64-unknown-none` for the Rust part, `i686-unknown-none` for the legacy stage 4);
+- `proka-kernel` — not produced by the bootloader, but its header must satisfy @sec-kernel-header.
+
+::: {.callout-note}
+`pkldr` **must** sit in the root of the boot partition. The BIOS chain locates it by scanning the root directory, not by an on-disk path convention, so a subdirectory will not be found.
+:::
+
+## Known Limitations
+
+- Legacy path assumes the firmware provides `INT 0x13` extensions and a VBE 2.0+ mode; there is no VGA text fallback for graphics mode selection;
+- The boot media is assumed FAT32 with partition type `0x91`; other partition types are not probed;
+- UEFI path requires firmware that keeps a graphics output protocol alive until `ExitBootServices`; headless servers without GOP cannot be booted this way yet;
+- No secure boot signing chain: the `.efi` is unsigned.

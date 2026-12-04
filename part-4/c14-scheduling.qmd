@@ -1,0 +1,107 @@
+# Context and Scheduling {#sec-scheduling}
+
+## The Saved Context
+
+A process's `Context` is a flat snapshot of every register the kernel must restore to resume it:
+
+```rust
+#[repr(C)]
+pub struct Context {
+    pub rax: u64, pub rbx: u64, pub rcx: u64, pub rdx: u64,
+    pub rsi: u64, pub rdi: u64, pub rsp: u64, pub rbp: u64,
+    pub r8: u64,  pub r9: u64,  pub r10: u64, pub r11: u64,
+    pub r12: u64, pub r13: u64, pub r14: u64, pub r15: u64,
+    pub rflags: u64,
+    pub rip: u64,
+    pub cs: u64, pub ss: u64,
+}
+```
+
+| Group | Fields | Notes |
+|:---|:---|:---|
+| General purpose | `rax` … `r15` | 15 registers plus `rax`; `rbp` and `rsp` are tracked separately because the stack frame must be rebuilt first |
+| Flags | `rflags` | `IF` and `ID` set at creation; a resumed process must be interruptible |
+| Control flow | `rip`, `cs`, `ss` | Selectors are stored as full 64-bit values, not packed into a 16-bit field |
+
+: `Context` field groups {#tbl-context}
+
+`CS` and `SS` being full `u64`s is a deliberate waste of 12 bytes per process: it keeps the structure `#[repr(C)]` without bitfields, so it can be written by assembly and read by Rust without a conversion step. At 16 384 processes the waste is 192 KiB, which is irrelevant next to the simplicity gained.
+
+There is no `fs_base`/`gs_base` field. Consequence: thread-local storage is not available across a switch, and any future TLS support must extend this structure — a change that touches every architecture, which is why it has been deferred rather than added opportunistically.
+
+## Initial Context
+
+```rust
+impl Context {
+    pub fn normal() -> Self { /* cs = GDT.user_code,  ss = GDT.user_data,   rsp = 0x7FFFFFFFF000 */ }
+    pub fn driver() -> Self { /* cs = GDT.kernel_code, ss = GDT.kernel_data, rsp = 0x7FFFFFFFF000 */ }
+}
+```
+
+Both constructors set `RIP = 0x200000`, `RFLAGS = IF | ID`, and default every general-purpose register to zero. The only difference is the selector pair, which is the entire privilege decision: a context with `cs = GDT.user_code` will `iret`/`sysret` into ring 3, and one with `cs = GDT.kernel_code` into ring 0.
+
+| Field | Normal | Driver |
+|:---|:---|:---|
+| `rip` | `0x200000` | `0x200000` |
+| `rsp`, `rbp` | `0x7FFFFFFFF000` | `0x7FFFFFFFF000` |
+| `cs` | `GDT.user_code` | `GDT.kernel_code` |
+| `ss` | `GDT.user_data` | `GDT.kernel_data` |
+| `rflags` | `IF \| ID` | `IF \| ID` |
+
+: Initial context per domain {#tbl-initial-context}
+
+::: {.callout-tip}
+`RIP = 0x200000` assumes the first executable section was mapped at the base of the section window. It holds because sections are packed upward from exactly that address, but it means a PKE whose first loadable section is *not* executable would start execution in data. The loader does not guard against this today; a validator that checks "section 0 is executable when it is the entry section" would close the hole without changing the ABI.
+:::
+
+## Queues and Identifiers
+
+Scheduling state is three globals and two vectors:
+
+| Item | Type | Meaning |
+|:---|:---|:---|
+| `NORMAL_QUEUE` | `Mutex<Vec<usize>>` | Indices of runnable normal processes |
+| `DRIVER_QUEUE` | `Mutex<Vec<usize>>` | Indices of runnable drivers |
+| `IS_DRIVER` | `AtomicBool` | Which domain is currently executing |
+| `CURRENT_ID` | `AtomicUsize` | Current PID or DID; **initialised to 16383**, not 0 |
+| `NORMAL_PROCESS` / `DRIVER_PROCESS` | `RwLock<…Table>` | The slot tables, `MAX_PS = 16384` entries each |
+
+: Scheduler globals {#tbl-scheduler-globals}
+
+`CURRENT_ID` starting at `MAX_PS - 1` is not an off-by-one. It is a sentinel that is *out of range* for a valid index, chosen so that the first switch cannot mistake "no process has run yet" for "process 0 is running". Any consumer that reads `CURRENT_ID` before the first switch sees an impossible value and can branch on it.
+
+Because indices are recycled, a PID is only meaningful while the process is present. Code that stores a PID and dereferences it later must first check `present`; the scheduler itself does exactly that.
+
+## The Switch
+
+`switch_task` is an interrupt handler, invoked from the timer. It is not a function the scheduler calls — the timer calls it. That ordering matters, because it means the switch always happens on a kernel stack that the interrupt gate already established.
+
+The sequence:
+
+1. Save the current `CR3`, then load the kernel `PML4` from the fixed physical address `0x100000`, with an `mfence` between them;
+2. Save `rbp`, so the outgoing stack frame can be reconstructed later;
+3. Acknowledge the local APIC — **immediately after the table switch**, before doing anything else;
+4. Snapshot the outgoing `RIP`, `RSP`, `CS`, `SS`, `RFLAGS` from the interrupt frame;
+5. If both queues are empty, return without switching;
+6. Read `CURRENT_ID` and `IS_DRIVER`, then pick the next process, flipping `IS_DRIVER` when moving between domains;
+7. Persist the outgoing context into its slot, load the incoming one, and `iretq` out of the interrupt.
+
+Step 3 deserves emphasis. If the EOI is deferred until after the context restore, the LAPIC's in-service bit stays set and, even in periodic mode, no further timer interrupts arrive — the switch path never reaches the EOI because it leaves through `iretq` into a different process. The observable symptom is "the timer fires exactly once, then the system freezes with a single running task". The comment in the source calls this out explicitly, and the ordering is load-bearing: moving the EOI later silently reintroduces the bug.
+
+## Domain Alternation
+
+The policy is embarrassingly simple, and is stated here so nobody looks for a more sophisticated one:
+
+- If the current process is a driver and the normal queue is non-empty, switch to a normal process (`IS_DRIVER ← false`);
+- Otherwise, stay in the current domain and take the next entry from that domain's queue;
+- An empty queue in either domain is not an error; the other domain simply runs.
+
+This drains one domain's queue before moving to the other, which is the mitigation for the `CR3` cost noted in @tbl-domains. There is no timeslice, no priority ordering beyond insertion order, and no preemption inside the kernel. `priority` is stored on the process object and is currently unused by the switch itself.
+
+::: {.callout-important}
+`priority` being recorded but not honoured is a documented inconsistency, not an oversight: the field exists because the creation API takes it, and honouring it requires a priority queue rather than a `Vec`. Until that lands, passing a priority has no effect on scheduling order.
+:::
+
+## Interruptibility
+
+Every process is created with `IF` set, so a running process can be preempted by the timer at any instruction boundary. There is no cooperative scheduling mode and no way for a process to disable interrupts from ring 3 — `CLI` is privileged, and a driver that executes it will simply stop receiving timer interrupts for its own CPU, which is a bug the driver owns rather than a kernel policy.
